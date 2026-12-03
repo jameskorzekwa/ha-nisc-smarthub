@@ -462,3 +462,39 @@ async def test_latest_day_waits_until_the_day_is_complete(
     latest = sensor(ha, entry, "latest_day_grid_import")
     assert latest.attributes["date"] == date(2026, 6, 16)
     assert float(latest.state) == 20.8
+
+
+async def test_sign_in_dialog_opened_by_a_failed_setup_keeps_its_session(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """The dialog a failed setup opens must be able to reach the portal.
+
+    Home Assistant closes every HTTP session created while an entry is being
+    set up as soon as that setup fails. The dialog is created in exactly that
+    moment, so it needs a session of its own, which it closes when it ends.
+    """
+    patch_client.usage_error = SmartHubSignInRefused("refused")
+    await setup_entry(ha, entry)
+    (progress,) = ha.config_entries.flow.async_progress_by_handler(DOMAIN)
+    flow = ha.config_entries.flow._progress[progress["flow_id"]]
+
+    session = flow._session
+    assert session is not None
+    assert not session.closed
+
+    ha.config_entries.flow.async_abort(progress["flow_id"])
+    assert session.closed
+
+
+async def test_sign_in_dialog_opens_even_if_the_lockout_lookup_breaks(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """The lockout rule only decorates the dialog; it must never prevent it."""
+    patch_client.usage_error = SmartHubSignInRefused("refused")
+    patch_client.policy_error = RuntimeError("unexpected")
+
+    await setup_entry(ha, entry)
+
+    (progress,) = ha.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert progress["step_id"] == "reauth_confirm"
+    assert progress["context"]["source"] == SOURCE_REAUTH

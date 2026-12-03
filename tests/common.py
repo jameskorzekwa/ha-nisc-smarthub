@@ -168,6 +168,7 @@ class FakePortal:
         self.utility_name: str | None = UTILITY_NAME
         self.two_factor_required = False
         self.login_policy: LoginPolicy | None = None
+        self.policy_error: Exception | None = None
         # (host, email, password) of every client the integration created.
         self.created: list[tuple[str, str, str]] = []
         self.logins = 0
@@ -244,6 +245,8 @@ class FakePortal:
 
     async def async_get_login_policy(self) -> LoginPolicy | None:
         """Return the portal's rule for refused sign-ins."""
+        if self.policy_error is not None:
+            raise self.policy_error
         return self.login_policy
 
     async def async_get_user_data(self) -> list[dict[str, Any]]:
