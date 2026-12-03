@@ -69,6 +69,11 @@ tests/
   `ConfigEntryAuthFailed` without a request while it is set. Only the
   reauth/reconfigure flow clears it. Never add a code path that sends a stored
   password again after a refusal. Outages and garbled answers are not refusals.
+- The config flow owns its HTTP session (`auto_cleanup=False`, detached in
+  `async_remove`). A session from plain `async_create_clientsession` made
+  while an entry is being set up is closed by Home Assistant when that setup
+  fails, which is when the reauth dialog is created; 0.2.0 crashed there.
+  Nothing that only decorates a dialog may raise out of a flow step.
 - Entry minor version 2 added the hold; migrating from 1.1 sets
   `sign_in_hold: upgrade` because 1.1 could not tell whether the password had
   been refused.

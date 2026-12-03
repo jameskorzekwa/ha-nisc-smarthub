@@ -12,6 +12,7 @@ import voluptuous as vol
 from aiohttp import ClientSession
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
     TextSelector,
@@ -109,10 +110,22 @@ class SmartHubConfigFlow(ConfigFlow, domain=DOMAIN):
         self._candidates: list[str] = []
 
     def _new_client(self, host: str, username: str, password: str) -> SmartHubClient:
-        """Return a client that shares this flow's HTTP session."""
+        """Return a client that shares this flow's HTTP session.
+
+        The session belongs to the flow and nothing else. Left to itself, Home
+        Assistant ties a session created while a config entry is being set up
+        to that entry and closes it the moment the setup fails, which is
+        exactly when the sign-in dialog is opened.
+        """
         if self._session is None:
-            self._session = async_create_clientsession(self.hass)
+            self._session = async_create_clientsession(self.hass, auto_cleanup=False)
         return SmartHubClient(self._session, host, username, password)
+
+    @callback
+    def async_remove(self) -> None:
+        """Release the HTTP session when the flow ends."""
+        if self._session is not None:
+            self._session.detach()
 
     async def _async_sign_in(self, client: SmartHubClient) -> str | None:
         """Sign in and return None, or the key of the error to show."""
@@ -137,8 +150,16 @@ class SmartHubConfigFlow(ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     async def _async_lockout_notice(client: SmartHubClient) -> str:
-        """Describe the portal's rule for refused sign-ins, if it publishes one."""
-        policy = await client.async_get_login_policy()
+        """Describe the portal's rule for refused sign-ins, if it publishes one.
+
+        The rule only adds a warning to a dialog. Whatever goes wrong while
+        fetching it, the dialog must still open.
+        """
+        try:
+            policy = await client.async_get_login_policy()
+        except Exception:
+            _LOGGER.debug("Could not read the portal's lockout rule", exc_info=True)
+            return ""
         if policy is None:
             return ""
         parts = []
