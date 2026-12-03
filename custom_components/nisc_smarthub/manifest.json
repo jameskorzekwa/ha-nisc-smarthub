@@ -1,14 +1,20 @@
 {
   "domain": "nisc_smarthub",
   "name": "NISC SmartHub",
-  "codeowners": ["@jameskorzekwa"],
+  "codeowners": [
+    "@jameskorzekwa"
+  ],
   "config_flow": true,
-  "dependencies": ["recorder"],
+  "dependencies": [
+    "recorder"
+  ],
   "documentation": "https://github.com/jameskorzekwa/ha-nisc-smarthub",
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/jameskorzekwa/ha-nisc-smarthub/issues",
-  "loggers": ["custom_components.nisc_smarthub"],
+  "loggers": [
+    "custom_components.nisc_smarthub"
+  ],
   "requirements": [],
-  "version": "0.2.0"
+  "version": "0.2.1"
 }
