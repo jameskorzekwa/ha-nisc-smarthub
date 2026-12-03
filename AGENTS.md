@@ -20,7 +20,18 @@ tests/
 ## PORTAL API (unofficial, observed 2026-11)
 
 - Sign-in: `POST /services/oauth/auth/v2`, form `userId` + `password` ->
-  `authorizationToken`, `expiresIn` (299 s), `primaryUsername`.
+  `authorizationToken`, `expiresIn` (299 s), `primaryUsername`. A refusal is
+  HTTP 200 with `status` and no token: `FAILURE` (wrong email or password, or
+  locked login; indistinguishable), `TWO_FACTOR_INVALID` (a code is needed),
+  `OLD_CREDENTIALS` (password must be changed on the website). `SUCCESS` and
+  `NO_ACCOUNTS` are the accepted statuses.
+- `GET /services/two-factor?userId=&isLogin=true` -> JSON boolean, no auth. The
+  sign-in page asks this before sending the password. Never call
+  `POST /services/two-factor/send`: it sends the user a code.
+- Lockout rule, no auth: `GET /ui/assets/environments/environment.json` ->
+  `spillwayUrl`; then `GET {spillwayUrl}/api/smarthub-settings/api/verified/v2/settings/login`
+  with header `X-NISC-DOMAIN: <subdomain>` -> `failedLoginLockoutLimit`,
+  `userLockedMessage`.
 - Secured calls: `Authorization: Bearer`, `X-NISC-SmartHub-Username: <email>`.
 - `GET /services/secured/user-data?userId=` accounts, service locations,
   `lastBillPresReadDtTm` (start of the current billing period).
@@ -52,10 +63,22 @@ tests/
   before the first rewritten one.
 - Sensors deliberately have no `state_class`: their values arrive late, so
   recording them as statistics would date the energy wrongly.
+- Refused sign-ins lock logins (limits as low as 3 seen). One refusal is final:
+  the client raises the same error again without a request, the coordinator
+  writes `sign_in_hold` into the entry data, and `async_setup_entry` raises
+  `ConfigEntryAuthFailed` without a request while it is set. Only the
+  reauth/reconfigure flow clears it. Never add a code path that sends a stored
+  password again after a refusal. Outages and garbled answers are not refusals.
+- Entry minor version 2 added the hold; migrating from 1.1 sets
+  `sign_in_hold: upgrade` because 1.1 could not tell whether the password had
+  been refused.
+- The "latest day" sensors use the newest day the imported readings fully
+  cover (`_async_covered_until`), not simply yesterday.
 
 ## CONVENTIONS
 
 - Tests request the `ha` fixture, never `hass`: the recorder must exist first.
+- Test entries need `minor_version=2`, or the migration puts them on hold.
 - No real account, meter, name or address in the repository.
 - HTTP is mocked with the harness's `AiohttpClientMocker` (`aioresponses` does
   not work with current aiohttp).

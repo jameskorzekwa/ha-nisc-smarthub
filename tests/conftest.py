@@ -66,11 +66,16 @@ def portal() -> FakePortal:
 @pytest.fixture
 def patch_client(portal: FakePortal) -> Iterator[FakePortal]:
     """Make the integration and its config flow talk to the fake portal."""
+
+    def create(session: object, host: str, username: str, password: str) -> FakePortal:
+        portal.created.append((host, username, password))
+        return portal
+
     with (
-        patch("custom_components.nisc_smarthub.SmartHubClient", return_value=portal),
+        patch("custom_components.nisc_smarthub.SmartHubClient", side_effect=create),
         patch(
             "custom_components.nisc_smarthub.config_flow.SmartHubClient",
-            return_value=portal,
+            side_effect=create,
         ),
     ):
         yield portal
@@ -83,6 +88,8 @@ def entry() -> MockConfigEntry:
         domain=DOMAIN,
         title=f"{UTILITY_NAME} (100 Example Way)",
         unique_id=f"{HOST}_{ACCOUNT}_{LOCATION}",
+        version=1,
+        minor_version=2,
         data={
             CONF_HOST: HOST,
             CONF_USERNAME: USERNAME,

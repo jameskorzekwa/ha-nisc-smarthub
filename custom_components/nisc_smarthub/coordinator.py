@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -21,6 +21,7 @@ from .const import (
     CONF_ACCOUNT,
     CONF_PRODUCTION_METER,
     CONF_SERVICE_LOCATION,
+    CONF_SIGN_IN_HOLD,
     CONF_UTILITY_NAME,
     DOMAIN,
     GRID_IMPORT,
@@ -127,10 +128,28 @@ class SmartHubCoordinator(DataUpdateCoordinator[SmartHubData]):
             )
         return extract_energy(net_meter, explorer, self.production_meter)
 
+    @callback
+    def _async_hold_sign_in(self, err: SmartHubAuthError) -> None:
+        """Record that the stored sign-in must not be used again.
+
+        The record is kept in the entry so that it survives a restart: the next
+        start then asks the user instead of asking the portal.
+        """
+        entry = self.config_entry
+        if entry.data.get(CONF_SIGN_IN_HOLD) != err.hold:
+            self.hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_SIGN_IN_HOLD: err.hold}
+            )
+
     async def _async_update_data(self) -> SmartHubData:
+        if hold := self.config_entry.data.get(CONF_SIGN_IN_HOLD):
+            raise ConfigEntryAuthFailed(
+                f"The stored sign-in is on hold ({hold}) until it is confirmed"
+            )
         try:
             data = await self._async_fetch_summary()
         except SmartHubAuthError as err:
+            self._async_hold_sign_in(err)
             raise ConfigEntryAuthFailed(str(err)) from err
         except SmartHubError as err:
             raise UpdateFailed(str(err)) from err
@@ -170,7 +189,12 @@ class SmartHubCoordinator(DataUpdateCoordinator[SmartHubData]):
             data.period_totals[role] = round(
                 sum(value for day, value in days.items() if day >= period_start), 4
             )
-        complete_days = [day for day in daily.get(GRID_IMPORT, {}) if day < today]
+        # A day counts once the readings reach its end. Readings arrive hours
+        # late, so shortly after midnight yesterday is still incomplete.
+        covered_until = min(today, await self._async_covered_until() or today)
+        complete_days = [
+            day for day in daily.get(GRID_IMPORT, {}) if day < covered_until
+        ]
         if complete_days:
             data.latest_day = max(complete_days)
             data.latest_day_totals = {
@@ -191,6 +215,21 @@ class SmartHubCoordinator(DataUpdateCoordinator[SmartHubData]):
         except SmartHubError as err:
             _LOGGER.debug("Billing data is unavailable: %s", err)
         return data
+
+    async def _async_covered_until(self) -> date | None:
+        """Return the local day the imported readings have reached, if known."""
+        through = self.data_through
+        if through is None:
+            last_hour = await async_last_statistic_start(
+                self.hass,
+                statistic_id(self.account, self.service_location, GRID_IMPORT),
+            )
+            if last_hour is None:
+                return None
+            # The last imported hour may itself be incomplete, so count only
+            # up to its start.
+            through = last_hour
+        return dt_util.as_local(through).date()
 
     async def _async_import_start(self, now: datetime) -> datetime:
         """Return where the next statistics import should begin."""
@@ -239,6 +278,11 @@ class SmartHubCoordinator(DataUpdateCoordinator[SmartHubData]):
                 name_prefix=self.utility_name,
                 hourly=hourly,
             )
+        except SmartHubAuthError as err:
+            _LOGGER.warning("SmartHub statistics import stopped: %s", err)
+            self._async_hold_sign_in(err)
+            self.config_entry.async_start_reauth(self.hass)
+            return
         except SmartHubError as err:
             _LOGGER.warning("SmartHub statistics import failed: %s", err)
             return

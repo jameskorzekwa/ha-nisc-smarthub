@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Sign in to SmartHub",
-        "description": "Use the address and sign-in of your utility's SmartHub customer portal.",
+        "description": "Use the address and sign-in of your utility's SmartHub customer portal.\n\n{lockout_notice}",
         "data": {
           "host": "Portal address",
           "username": "Email",
@@ -28,15 +28,33 @@
       },
       "reauth_confirm": {
         "title": "Sign in again",
-        "description": "The portal no longer accepts the stored password for {username}.",
+        "description": "{reason}\n\nEnter the email and password that work on the portal's website.\n\n{lockout_notice}",
         "data": {
+          "username": "Email",
           "password": "Password"
+        },
+        "data_description": {
+          "username": "It may differ from the email used so far, as long as the login can see account {account}."
+        }
+      },
+      "reconfigure": {
+        "title": "Change the sign-in",
+        "description": "{reason}\n\nEnter the email and password that work on the portal's website.\n\n{lockout_notice}",
+        "data": {
+          "username": "Email",
+          "password": "Password"
+        },
+        "data_description": {
+          "username": "It may differ from the email used so far, as long as the login can see account {account}."
         }
       }
     },
     "error": {
       "invalid_host": "Enter the portal address, such as example.smarthub.coop.",
-      "invalid_auth": "The portal rejected the email or password. Accounts with two-factor authentication are not supported.",
+      "invalid_auth": "The portal refused this email and password. Check that they work on the portal's website before trying again: a portal can lock a login after a few refused sign-ins.",
+      "two_factor_required": "The portal asks for a two-factor code for this login, which this integration cannot provide. Use a login without two-factor authentication.",
+      "password_change_required": "The portal wants a new password for this login. Set one on the portal's website, then enter it here.",
+      "wrong_account": "This login works, but it cannot see the account this entry was set up for. To monitor a different account, add the integration again instead.",
       "cannot_connect": "The portal could not be reached.",
       "no_accounts": "This sign-in has no active electric account.",
       "unknown": "The portal answered in an unexpected way. See the log for details."
@@ -44,23 +62,48 @@
     "abort": {
       "already_configured": "This service location is already set up.",
       "cannot_connect": "The meters of this account could not be read. Try again later.",
-      "reauth_successful": "The new password works."
+      "reauth_successful": "The sign-in works.",
+      "reconfigure_successful": "The sign-in was changed."
     }
   },
   "entity": {
     "sensor": {
-      "billing_period_grid_import": { "name": "Billing period grid import" },
-      "billing_period_grid_export": { "name": "Billing period grid export" },
-      "billing_period_solar_production": { "name": "Billing period solar production" },
-      "billing_period_home_consumption": { "name": "Billing period home consumption" },
-      "billing_period_energy_cost": { "name": "Billing period energy cost" },
-      "latest_day_grid_import": { "name": "Latest day grid import" },
-      "latest_day_grid_export": { "name": "Latest day grid export" },
-      "latest_day_solar_production": { "name": "Latest day solar production" },
-      "latest_day_home_consumption": { "name": "Latest day home consumption" },
-      "last_bill": { "name": "Last bill" },
-      "balance_due": { "name": "Balance due" },
-      "data_through": { "name": "Data available through" }
+      "billing_period_grid_import": {
+        "name": "Billing period grid import"
+      },
+      "billing_period_grid_export": {
+        "name": "Billing period grid export"
+      },
+      "billing_period_solar_production": {
+        "name": "Billing period solar production"
+      },
+      "billing_period_home_consumption": {
+        "name": "Billing period home consumption"
+      },
+      "billing_period_energy_cost": {
+        "name": "Billing period energy cost"
+      },
+      "latest_day_grid_import": {
+        "name": "Latest day grid import"
+      },
+      "latest_day_grid_export": {
+        "name": "Latest day grid export"
+      },
+      "latest_day_solar_production": {
+        "name": "Latest day solar production"
+      },
+      "latest_day_home_consumption": {
+        "name": "Latest day home consumption"
+      },
+      "last_bill": {
+        "name": "Last bill"
+      },
+      "balance_due": {
+        "name": "Balance due"
+      },
+      "data_through": {
+        "name": "Data available through"
+      }
     }
   }
 }

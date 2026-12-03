@@ -13,11 +13,15 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nisc_smarthub.api import (
-    SmartHubAuthError,
+    LoginPolicy,
     SmartHubConnectionError,
     SmartHubError,
+    SmartHubPasswordChangeRequired,
+    SmartHubSignInRefused,
+    SmartHubTwoFactorRequired,
 )
 from custom_components.nisc_smarthub.config_flow import (
+    HOLD_REASONS,
     NO_PRODUCTION_METER,
     normalize_host,
 )
@@ -25,8 +29,11 @@ from custom_components.nisc_smarthub.const import (
     CONF_ACCOUNT,
     CONF_PRODUCTION_METER,
     CONF_SERVICE_LOCATION,
+    CONF_SIGN_IN_HOLD,
     CONF_UTILITY_NAME,
     DOMAIN,
+    HOLD_REFUSED,
+    HOLD_UPGRADE,
 )
 
 from .common import (
@@ -41,6 +48,12 @@ from .common import (
 )
 
 SIGN_IN = {CONF_HOST: HOST, CONF_USERNAME: USERNAME, CONF_PASSWORD: PASSWORD}
+NEW_SIGN_IN = {CONF_USERNAME: "other@example.com", CONF_PASSWORD: "new password"}
+POLICY = LoginPolicy(3, "Invalid login. Call Member Services.")
+LOCKOUT_NOTICE = (
+    "This portal locks a login after 3 refused sign-ins. Its notice reads: "
+    "\u201cInvalid login. Call Member Services.\u201d"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -159,7 +172,9 @@ async def test_several_locations_are_offered(
 @pytest.mark.parametrize(
     ("error", "shown"),
     [
-        (SmartHubAuthError("no"), "invalid_auth"),
+        (SmartHubSignInRefused("no"), "invalid_auth"),
+        (SmartHubTwoFactorRequired("code"), "two_factor_required"),
+        (SmartHubPasswordChangeRequired("old"), "password_change_required"),
         (SmartHubConnectionError("down"), "cannot_connect"),
         (SmartHubError("odd"), "unknown"),
     ],
@@ -222,29 +237,162 @@ async def test_same_location_is_not_added_twice(
     assert result["reason"] == "already_configured"
 
 
-async def test_reauth_stores_the_new_password(
+async def test_refused_sign_in_shows_the_lockout_rule(
+    ha: HomeAssistant, patch_client: FakePortal
+) -> None:
+    """After a refusal the form says how many more the portal tolerates."""
+    patch_client.login_policy = POLICY
+    result = await ha.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    assert result["description_placeholders"] == {"lockout_notice": ""}
+
+    patch_client.login_error = SmartHubSignInRefused("no")
+    result = await ha.config_entries.flow.async_configure(result["flow_id"], SIGN_IN)
+
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert result["description_placeholders"] == {"lockout_notice": LOCKOUT_NOTICE}
+
+
+async def test_two_factor_login_is_refused_without_a_sign_in_attempt(
+    ha: HomeAssistant, patch_client: FakePortal
+) -> None:
+    """A login that needs a code is turned away before the password is sent."""
+    patch_client.two_factor_required = True
+
+    result = await start(ha)
+
+    assert result["errors"] == {"base": "two_factor_required"}
+    assert patch_client.logins == 0
+
+
+async def test_sign_in_again_accepts_a_different_email(
     ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
 ) -> None:
-    """After a password change the new one is checked and saved."""
+    """The email can be replaced together with the password."""
+    patch_client.login_policy = POLICY
     entry.add_to_hass(ha)
-    result = await entry.start_reauth_flow(ha)
-    assert result["step_id"] == "reauth_confirm"
-    assert result["description_placeholders"]["username"] == USERNAME
+    ha.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_SIGN_IN_HOLD: HOLD_REFUSED}
+    )
 
-    patch_client.login_error = SmartHubAuthError("no")
+    result = await entry.start_reauth_flow(ha)
+
+    assert result["step_id"] == "reauth_confirm"
+    # Home Assistant adds the entry's name to the placeholders of this dialog.
+    assert result["description_placeholders"] == {
+        "name": entry.title,
+        "account": ACCOUNT,
+        "reason": HOLD_REASONS[HOLD_REFUSED],
+        "lockout_notice": LOCKOUT_NOTICE,
+    }
+    # Showing the form must not sign in.
+    assert patch_client.logins == 0
+
+    patch_client.login_error = SmartHubSignInRefused("no")
     result = await ha.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_PASSWORD: "wrong"}
+        result["flow_id"], {CONF_USERNAME: USERNAME, CONF_PASSWORD: "wrong"}
     )
     assert result["errors"] == {"base": "invalid_auth"}
     assert entry.data[CONF_PASSWORD] == PASSWORD
+    assert entry.data[CONF_SIGN_IN_HOLD] == HOLD_REFUSED
 
     patch_client.login_error = None
     result = await ha.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_PASSWORD: "new password"}
+        result["flow_id"], NEW_SIGN_IN
     )
     await ha.async_block_till_done()
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_USERNAME] == "other@example.com"
     assert entry.data[CONF_PASSWORD] == "new password"
+    assert not entry.data[CONF_SIGN_IN_HOLD]
     assert entry.data[CONF_ACCOUNT] == ACCOUNT
+    assert patch_client.created[-1] == (HOST, "other@example.com", "new password")
+
+
+async def test_sign_in_again_explains_an_upgrade(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """After an update the dialog says why it is asking."""
+    entry.add_to_hass(ha)
+    ha.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_SIGN_IN_HOLD: HOLD_UPGRADE}
+    )
+
+    result = await entry.start_reauth_flow(ha)
+
+    assert result["description_placeholders"]["reason"] == HOLD_REASONS[HOLD_UPGRADE]
+    assert result["description_placeholders"]["lockout_notice"] == ""
+
+
+async def test_sign_in_again_rejects_a_login_for_another_account(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """A working login that cannot see this entry's account is not stored."""
+    entry.add_to_hass(ha)
+    result = await entry.start_reauth_flow(ha)
+    patch_client.locations = ("8888888",)
+
+    result = await ha.config_entries.flow.async_configure(
+        result["flow_id"], NEW_SIGN_IN
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "wrong_account"}
+    assert entry.data[CONF_USERNAME] == USERNAME
+    assert entry.data[CONF_PASSWORD] == PASSWORD
+
+
+async def test_sign_in_again_with_a_two_factor_login(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """A login that needs a code is not tried."""
+    entry.add_to_hass(ha)
+    result = await entry.start_reauth_flow(ha)
+    patch_client.two_factor_required = True
+
+    result = await ha.config_entries.flow.async_configure(
+        result["flow_id"], NEW_SIGN_IN
+    )
+
+    assert result["errors"] == {"base": "two_factor_required"}
+    assert patch_client.logins == 0
+    assert entry.data[CONF_USERNAME] == USERNAME
+
+
+async def test_reconfigure_changes_the_sign_in(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """The sign-in of a working entry can be changed at any time."""
+    entry.add_to_hass(ha)
+
+    result = await entry.start_reconfigure_flow(ha)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+    assert result["description_placeholders"] == {
+        "account": ACCOUNT,
+        "reason": "",
+        "lockout_notice": "",
+    }
+
+    patch_client.usage_error = None
+    patch_client.locations = ()
+    result = await ha.config_entries.flow.async_configure(
+        result["flow_id"], NEW_SIGN_IN
+    )
+    assert result["errors"] == {"base": "wrong_account"}
+
+    patch_client.locations = (LOCATION,)
+    result = await ha.config_entries.flow.async_configure(
+        result["flow_id"], NEW_SIGN_IN
+    )
+    await ha.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_USERNAME] == "other@example.com"
+    assert entry.data[CONF_PASSWORD] == "new password"
+    assert entry.data[CONF_SERVICE_LOCATION] == LOCATION

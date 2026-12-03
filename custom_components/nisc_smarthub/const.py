@@ -10,6 +10,15 @@ CONF_ACCOUNT = "account"
 CONF_SERVICE_LOCATION = "service_location"
 CONF_PRODUCTION_METER = "production_meter"
 CONF_UTILITY_NAME = "utility_name"
+CONF_SIGN_IN_HOLD = "sign_in_hold"
+
+# Why the stored sign-in is on hold. While it is, the portal is not contacted
+# with it at all: a portal can lock a login after a few refused sign-ins, so a
+# sign-in that was refused once is never retried without the user.
+HOLD_REFUSED = "refused"
+HOLD_TWO_FACTOR = "two_factor"
+HOLD_PASSWORD_CHANGE = "password_change"
+HOLD_UPGRADE = "upgrade"
 
 UPDATE_INTERVAL = timedelta(hours=1)
 

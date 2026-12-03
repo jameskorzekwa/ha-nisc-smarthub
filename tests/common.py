@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from custom_components.nisc_smarthub.api import SmartHubError
+from custom_components.nisc_smarthub.api import LoginPolicy, SmartHubError
 from custom_components.nisc_smarthub.const import (
     SCREEN_NET_METER_ANALYSIS,
     TIME_FRAME_DAILY,
@@ -166,8 +166,21 @@ class FakePortal:
         self.interval_error: Exception | None = None
         self.billing_error: Exception | None = None
         self.utility_name: str | None = UTILITY_NAME
+        self.two_factor_required = False
+        self.login_policy: LoginPolicy | None = None
+        # (host, email, password) of every client the integration created.
+        self.created: list[tuple[str, str, str]] = []
         self.logins = 0
         self.usage_calls: list[tuple[str, str, datetime, datetime]] = []
+
+    @property
+    def sign_in_clients(self) -> list[tuple[str, str, str]]:
+        """Return the clients that were given a password and so could sign in.
+
+        The sign-in dialogs also create a client without one, only to look up
+        the portal's lockout rule.
+        """
+        return [created for created in self.created if created[2]]
 
     def interval(self, at: datetime) -> dict[str, float]:
         """Return the energy flows of the 15 minutes starting at ``at``."""
@@ -224,6 +237,14 @@ class FakePortal:
         self.logins += 1
         if self.login_error is not None:
             raise self.login_error
+
+    async def async_requires_two_factor(self) -> bool:
+        """Say whether the login needs a two-factor code."""
+        return self.two_factor_required
+
+    async def async_get_login_policy(self) -> LoginPolicy | None:
+        """Return the portal's rule for refused sign-ins."""
+        return self.login_policy
 
     async def async_get_user_data(self) -> list[dict[str, Any]]:
         """Return the user's accounts."""

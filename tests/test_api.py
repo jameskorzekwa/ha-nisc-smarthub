@@ -18,10 +18,14 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 from yarl import URL
 
 from custom_components.nisc_smarthub.api import (
+    LoginPolicy,
     SmartHubAuthError,
     SmartHubClient,
     SmartHubConnectionError,
     SmartHubError,
+    SmartHubPasswordChangeRequired,
+    SmartHubSignInRefused,
+    SmartHubTwoFactorRequired,
 )
 from custom_components.nisc_smarthub.const import (
     SCREEN_NET_METER_ANALYSIS,
@@ -35,6 +39,11 @@ BASE = f"https://{HOST}"
 LOGIN_URL = f"{BASE}/services/oauth/auth/v2"
 POLL_URL = f"{BASE}/services/secured/utility-usage/poll"
 USER_DATA_URL = f"{BASE}/services/secured/user-data?userId={USERNAME}"
+TWO_FACTOR_URL = f"{BASE}/services/two-factor?userId={USERNAME}&isLogin=true"
+ENVIRONMENT_URL = f"{BASE}/ui/assets/environments/environment.json"
+SETTINGS_HOST = "https://settings.example.net"
+SETTINGS_URL = f"{SETTINGS_HOST}/api/smarthub-settings/api/verified/v2/settings/login"
+LOCKED_MESSAGE = "Invalid login. Repeated failed attempts will lock your account."
 
 START = datetime(2026, 6, 1, 6, tzinfo=UTC)
 END = datetime(2026, 6, 2, 6, tzinfo=UTC)
@@ -136,12 +145,18 @@ async def test_signs_in_once_and_sends_the_token(
 @pytest.mark.parametrize(
     ("response", "error"),
     [
-        ({"status": 401}, SmartHubAuthError),
-        ({"status": 403}, SmartHubAuthError),
+        ({"status": 401}, SmartHubSignInRefused),
+        ({"status": 403}, SmartHubSignInRefused),
+        ({"json": {"status": "FAILURE"}}, SmartHubSignInRefused),
+        ({"json": {"status": "SOMETHING_NEW"}}, SmartHubSignInRefused),
+        ({"json": {"status": "TWO_FACTOR_INVALID"}}, SmartHubTwoFactorRequired),
+        ({"json": {"status": "OLD_CREDENTIALS"}}, SmartHubPasswordChangeRequired),
         ({"status": 500}, SmartHubConnectionError),
-        ({"json": {"status": "TWO_FACTOR_REQUIRED"}}, SmartHubAuthError),
         ({"exc": aiohttp.ClientConnectionError("down")}, SmartHubConnectionError),
         ({"exc": TimeoutError()}, SmartHubConnectionError),
+        ({"json": {"status": "SUCCESS"}}, SmartHubError),
+        ({"json": {"unexpected": "shape"}}, SmartHubError),
+        ({"json": ["not", "an", "object"]}, SmartHubError),
     ],
 )
 async def test_sign_in_failures(
@@ -150,13 +165,165 @@ async def test_sign_in_failures(
     response: dict[str, Any],
     error: type[Exception],
 ) -> None:
-    """A rejected sign-in and an unreachable portal are told apart."""
+    """A refusal, a missing code, an outage and a garbled answer are told apart."""
     portal.reply("post", LOGIN_URL, **response)
 
     with pytest.raises(error) as raised:
         await client.async_login()
 
     assert type(raised.value) is error
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status": 401},
+        {"json": {"status": "FAILURE"}},
+        {"json": {"status": "TWO_FACTOR_INVALID"}},
+        {"json": {"status": "OLD_CREDENTIALS"}},
+    ],
+)
+async def test_a_refused_sign_in_is_never_sent_again(
+    portal: Portal, client: SmartHubClient, response: dict[str, Any]
+) -> None:
+    """One refusal is final: portals lock a login after a few of them."""
+    portal.reply("post", LOGIN_URL, **response)
+    portal.reply("get", USER_DATA_URL, json=[])
+
+    with pytest.raises(SmartHubAuthError) as first:
+        await client.async_get_user_data()
+    with pytest.raises(SmartHubAuthError) as second:
+        await client.async_login()
+    with pytest.raises(SmartHubAuthError):
+        await client.async_poll_usage(**POLL)
+
+    assert second.value is first.value
+    assert len(portal.calls("post", LOGIN_URL)) == 1
+    assert portal.calls("get", USER_DATA_URL) == []
+    assert portal.calls("post", POLL_URL) == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status": 500},
+        {"exc": TimeoutError()},
+        {"json": {"status": "SUCCESS"}},
+        {"json": ["not", "an", "object"]},
+    ],
+)
+async def test_an_outage_is_not_a_refusal(
+    portal: Portal, client: SmartHubClient, response: dict[str, Any]
+) -> None:
+    """When the portal did not say no, the next sign-in is tried as usual."""
+    portal.reply("post", LOGIN_URL, **response)
+    portal.reply("post", LOGIN_URL, json=login_ok())
+    portal.reply("get", USER_DATA_URL, json=[])
+
+    with pytest.raises(SmartHubError) as raised:
+        await client.async_get_user_data()
+    assert not isinstance(raised.value, SmartHubAuthError)
+
+    assert await client.async_get_user_data() == []
+    assert len(portal.calls("post", LOGIN_URL)) == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "required"),
+    [
+        ({"json": True}, True),
+        ({"json": False}, False),
+        ({"json": "true"}, False),
+        ({"status": 500}, False),
+        ({"exc": aiohttp.ClientConnectionError("down")}, False),
+    ],
+)
+async def test_two_factor_lookup(
+    portal: Portal, client: SmartHubClient, response: dict[str, Any], required: bool
+) -> None:
+    """The portal is asked whether a code is needed without signing in."""
+    portal.reply("get", TWO_FACTOR_URL, **response)
+
+    assert await client.async_requires_two_factor() is required
+    assert portal.calls("post", LOGIN_URL) == []
+
+
+async def test_login_policy(portal: Portal, client: SmartHubClient) -> None:
+    """The lockout rule is read from the sign-in page's settings."""
+    portal.reply("get", ENVIRONMENT_URL, json={"spillwayUrl": SETTINGS_HOST + "/"})
+    portal.reply(
+        "get",
+        SETTINGS_URL,
+        json={"failedLoginLockoutLimit": 3, "userLockedMessage": LOCKED_MESSAGE},
+    )
+
+    assert await client.async_get_login_policy() == LoginPolicy(3, LOCKED_MESSAGE)
+
+    ((_, headers),) = portal.calls("get", SETTINGS_URL)
+    assert headers["X-NISC-DOMAIN"] == "example"
+    assert portal.calls("post", LOGIN_URL) == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "policy"),
+    [
+        (
+            {
+                "failedLoginLockoutLimit": 5,
+                "userLockedMessage": {
+                    "type": "HTML",
+                    "content": "<p>Locked.&nbsp;Call  <b>us</b></p>",
+                },
+            },
+            LoginPolicy(5, "Locked. Call us"),
+        ),
+        (
+            {"failedLoginLockoutLimit": 0, "userLockedMessage": "Call us"},
+            LoginPolicy(None, "Call us"),
+        ),
+        ({"failedLoginLockoutLimit": True, "userLockedMessage": ""}, None),
+        ({"failedLoginLockoutLimit": 4}, LoginPolicy(4, None)),
+        ({"userLockedMessage": "x" * 900}, LoginPolicy(None, "x" * 400)),
+        ({}, None),
+        (["unexpected"], None),
+    ],
+)
+async def test_login_policy_shapes(
+    portal: Portal, client: SmartHubClient, settings: Any, policy: LoginPolicy | None
+) -> None:
+    """Odd settings are cleaned up or ignored, never passed through."""
+    portal.reply("get", ENVIRONMENT_URL, json={"spillwayUrl": SETTINGS_HOST})
+    portal.reply("get", SETTINGS_URL, json=settings)
+
+    assert await client.async_get_login_policy() == policy
+
+
+@pytest.mark.parametrize(
+    ("environment", "settings"),
+    [
+        ({"status": 404}, None),
+        ({"exc": aiohttp.ClientConnectionError("down")}, None),
+        ({"json": {"spillwayUrl": "http://plain.example.net"}}, None),
+        ({"json": {"spillwayUrl": None}}, None),
+        ({"json": ["unexpected"]}, None),
+        ({"json": {"spillwayUrl": SETTINGS_HOST}}, {"status": 500}),
+        ({"json": {"spillwayUrl": SETTINGS_HOST}}, {"exc": TimeoutError()}),
+    ],
+)
+async def test_login_policy_is_optional(
+    portal: Portal,
+    client: SmartHubClient,
+    environment: dict[str, Any],
+    settings: dict[str, Any] | None,
+) -> None:
+    """Any failure to read the rule just means it is unknown."""
+    portal.reply("get", ENVIRONMENT_URL, **environment)
+    if settings is not None:
+        portal.reply("get", SETTINGS_URL, **settings)
+
+    assert await client.async_get_login_policy() is None
+    if settings is None:
+        assert portal.calls("get", SETTINGS_URL) == []
 
 
 async def test_signs_in_again_when_the_token_is_refused(
