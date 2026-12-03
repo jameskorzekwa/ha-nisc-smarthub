@@ -10,5 +10,5 @@
   "issue_tracker": "https://github.com/jameskorzekwa/ha-nisc-smarthub/issues",
   "loggers": ["custom_components.nisc_smarthub"],
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

@@ -40,7 +40,7 @@ replace what was imported before.
 |---|---|
 | Billing period grid import / grid export / solar production / home consumption | kWh since the last billed meter read |
 | Billing period energy cost | Energy charges so far this period, less export credit |
-| Latest day grid import / grid export / solar production / home consumption | kWh for the most recent complete day (the `date` attribute says which) |
+| Latest day grid import / grid export / solar production / home consumption | kWh for the most recent day whose readings are all in (the `date` attribute says which) |
 | Last bill | Amount of the newest bill, with its date and billing period |
 | Balance due | Current balance, with its due date |
 | Data available through | End of the newest reading that has been imported |
@@ -52,8 +52,9 @@ demand charges appear on the bill, not in the portal's interval data.
 ## Requirements
 
 - Home Assistant 2025.11 or newer, with the recorder enabled.
-- A SmartHub portal account that signs in with an email and password. Accounts
-  protected by two-factor authentication are not supported.
+- A SmartHub portal login that signs in with an email and password. A login
+  protected by two-factor authentication cannot be used; the integration asks
+  the portal before signing in and tells you if a code would be needed.
 - Home Assistant's time zone must be the utility's time zone. The portal
   reports readings in local wall-clock time.
 
@@ -77,6 +78,34 @@ demand charges appear on the bill, not in the portal's interval data.
 Then open **Settings → Dashboards → Energy** and assign the statistics as in
 the table above. They appear in the pickers a minute or two after setup, once
 the first import has finished.
+
+## Changing the email or password
+
+Open the integration, choose **Reconfigure** from the entry's menu, and enter
+the email and password that work on the portal's website. The email may be a
+different one, as long as that login can see the same account and service
+location. History and the Energy dashboard setup are kept: they belong to the
+account, not to the login.
+
+## When the portal refuses the sign-in
+
+SmartHub portals can lock a login after a few refused sign-ins (some after
+three), and unlocking it can mean a call to the utility. The portal gives the
+same answer for a wrong password and for a locked login, so the two cannot be
+told apart. The integration is therefore strict:
+
+- A refused sign-in is **never retried on its own**, not at the next update
+  and not after a restart. Home Assistant shows **Sign in again** instead, and
+  the portal is not contacted until you answer it.
+- The **Sign in again** dialog says why it is asking, shows the portal's own
+  lockout rule when the portal publishes one, and accepts a different email.
+- Before entering a password there, check that it works on the portal's
+  website. Every refused try counts toward the lock.
+
+After updating from 0.1.0, Home Assistant asks you to sign in again once. That
+version did not record refusals and retried the stored password at every
+start, so whether the stored password is still good is unknown, and trying it
+could be the refusal that locks the login.
 
 ## How the numbers are derived
 

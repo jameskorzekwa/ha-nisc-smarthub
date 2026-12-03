@@ -6,8 +6,9 @@ from datetime import date
 from typing import Any
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
-from homeassistant.const import STATE_UNKNOWN
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -21,11 +22,22 @@ from custom_components.nisc_smarthub.api import (
     SmartHubAuthError,
     SmartHubConnectionError,
     SmartHubError,
+    SmartHubPasswordChangeRequired,
+    SmartHubSignInRefused,
+    SmartHubTwoFactorRequired,
 )
-from custom_components.nisc_smarthub.const import CONF_PRODUCTION_METER, DOMAIN
+from custom_components.nisc_smarthub.const import (
+    CONF_PRODUCTION_METER,
+    CONF_SIGN_IN_HOLD,
+    DOMAIN,
+    HOLD_PASSWORD_CHANGE,
+    HOLD_REFUSED,
+    HOLD_TWO_FACTOR,
+    HOLD_UPGRADE,
+)
 
-from .common import ACCOUNT, PASSWORD, USERNAME, UTILITY_NAME, FakePortal
-from .conftest import setup_entry
+from .common import ACCOUNT, PASSWORD, USERNAME, UTILITY_NAME, FakePortal, local
+from .conftest import settle, setup_entry
 
 ALL_SENSORS = {
     "billing_period_grid_import",
@@ -206,17 +218,158 @@ async def test_billing_outage_does_not_take_energy_sensors_down(
     assert sensor(ha, entry, "balance_due").state == STATE_UNKNOWN
 
 
-async def test_rejected_password_asks_to_sign_in_again(
-    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+def reauth_flows(hass: HomeAssistant) -> list[str]:
+    """Return the sources of the flows in progress for the integration."""
+    return [
+        flow["context"]["source"]
+        for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "hold"),
+    [
+        (SmartHubSignInRefused("refused"), HOLD_REFUSED),
+        (SmartHubTwoFactorRequired("code"), HOLD_TWO_FACTOR),
+        (SmartHubPasswordChangeRequired("old"), HOLD_PASSWORD_CHANGE),
+        (SmartHubAuthError("other"), HOLD_REFUSED),
+    ],
+)
+async def test_refused_sign_in_is_put_on_hold(
+    ha: HomeAssistant,
+    patch_client: FakePortal,
+    entry: MockConfigEntry,
+    error: Exception,
+    hold: str,
 ) -> None:
-    """A rejected sign-in stops setup and opens the reauthentication flow."""
-    patch_client.usage_error = SmartHubAuthError("rejected")
+    """A refused sign-in stops setup, is recorded, and asks the user."""
+    patch_client.usage_error = error
 
     await setup_entry(ha, entry)
 
     assert entry.state is ConfigEntryState.SETUP_ERROR
-    flows = ha.config_entries.flow.async_progress_by_handler(DOMAIN)
-    assert [flow["context"]["source"] for flow in flows] == [SOURCE_REAUTH]
+    assert entry.data[CONF_SIGN_IN_HOLD] == hold
+    assert reauth_flows(ha) == [SOURCE_REAUTH]
+
+
+async def test_refused_sign_in_is_not_retried_after_a_restart(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """A restart must not send a refused password again.
+
+    Portals lock a login after a few refused sign-ins. Trying the stored
+    password at every start would lock it without anyone noticing.
+    """
+    patch_client.usage_error = SmartHubSignInRefused("refused")
+    await setup_entry(ha, entry)
+    clients = len(patch_client.sign_in_clients)
+    requests = len(patch_client.usage_calls)
+    patch_client.usage_error = None  # the portal would accept it now
+
+    for _ in range(3):
+        await ha.config_entries.async_reload(entry.entry_id)
+        await settle(ha)
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert len(patch_client.sign_in_clients) == clients == 1
+    assert len(patch_client.usage_calls) == requests
+    assert patch_client.logins == 0
+    assert reauth_flows(ha) == [SOURCE_REAUTH]
+
+
+async def test_signing_in_again_ends_the_hold(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """Once the user confirms a sign-in, the entry loads and stays loaded."""
+    patch_client.usage_error = SmartHubSignInRefused("refused")
+    await setup_entry(ha, entry)
+    patch_client.usage_error = None
+    (flow,) = ha.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+    result = await ha.config_entries.flow.async_configure(
+        flow["flow_id"],
+        {CONF_USERNAME: "other@example.com", CONF_PASSWORD: "new password"},
+    )
+    await settle(ha)
+
+    assert result["reason"] == "reauth_successful"
+    assert entry.state is ConfigEntryState.LOADED
+    assert not entry.data[CONF_SIGN_IN_HOLD]
+    assert float(sensor(ha, entry, "billing_period_grid_import").state) == 153.1
+
+    await ha.config_entries.async_reload(entry.entry_id)
+    await settle(ha)
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_refusal_during_the_statistics_import(
+    ha: HomeAssistant, patch_client: FakePortal, entry: MockConfigEntry
+) -> None:
+    """A refusal in the background import also stops every further request."""
+    patch_client.interval_error = SmartHubSignInRefused("refused")
+
+    await setup_entry(ha, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data[CONF_SIGN_IN_HOLD] == HOLD_REFUSED
+    assert reauth_flows(ha) == [SOURCE_REAUTH]
+
+    requests = len(patch_client.usage_calls)
+    patch_client.interval_error = None
+    await entry.runtime_data.async_refresh()
+    await settle(ha)
+
+    assert len(patch_client.usage_calls) == requests
+    assert entry.runtime_data.last_update_success is False
+
+
+async def test_entry_from_the_first_version_asks_before_signing_in(
+    ha: HomeAssistant, patch_client: FakePortal
+) -> None:
+    """An upgraded entry does not gamble a sign-in attempt on an unknown password.
+
+    The first version did not record refusals, so the stored password may be
+    one the portal has already refused.
+    """
+    old = MockConfigEntry(
+        domain=DOMAIN,
+        title="Example",
+        unique_id="old",
+        version=1,
+        minor_version=1,
+        data={
+            "host": "example.smarthub.coop",
+            "username": USERNAME,
+            "password": PASSWORD,
+            "utility_name": UTILITY_NAME,
+            "account": ACCOUNT,
+            "service_location": "7654321",
+            "production_meter": None,
+        },
+    )
+
+    await setup_entry(ha, old)
+
+    assert old.minor_version == 2
+    assert old.data[CONF_SIGN_IN_HOLD] == HOLD_UPGRADE
+    assert old.data[CONF_PASSWORD] == PASSWORD
+    assert old.state is ConfigEntryState.SETUP_ERROR
+    assert patch_client.sign_in_clients == []
+    assert patch_client.usage_calls == []
+    assert reauth_flows(ha) == [SOURCE_REAUTH]
+
+
+async def test_entry_from_a_newer_version_is_left_alone(
+    ha: HomeAssistant, patch_client: FakePortal
+) -> None:
+    """An entry written by a later major version is not touched."""
+    newer = MockConfigEntry(domain=DOMAIN, version=2, data={"host": "x"})
+
+    await setup_entry(ha, newer)
+
+    assert newer.state is ConfigEntryState.MIGRATION_ERROR
+    assert CONF_SIGN_IN_HOLD not in newer.data
+    assert patch_client.created == []
 
 
 @pytest.mark.parametrize(
@@ -265,3 +418,47 @@ async def test_diagnostics_hide_the_account(
         assert secret not in text
     assert diagnostics["data"]["period_totals"]["grid_import"] == 153.1
     assert diagnostics["last_update_success"] is True
+
+
+async def test_latest_day_waits_until_the_day_is_complete(
+    ha: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    patch_client: FakePortal,
+    entry: MockConfigEntry,
+) -> None:
+    """Just after midnight yesterday's readings are not all in yet.
+
+    At 00:30 the portal has readings up to 20:00 the evening before. Yesterday
+    then totals 16.8 kWh instead of its final 20.8, so the day before is the
+    latest complete one until the rest arrives.
+    """
+    freezer.move_to(local(2026, 6, 17, 0, 30))
+    patch_client.data_end = local(2026, 6, 16, 20, 0)
+    await setup_entry(ha, entry)
+    # The import has now established how far the readings go.
+    await entry.runtime_data.async_refresh()
+    await settle(ha)
+
+    latest = sensor(ha, entry, "latest_day_grid_import")
+    assert latest.attributes["date"] == date(2026, 6, 15)
+    assert float(latest.state) == 20.8
+
+    # Three hours later the readings have passed midnight.
+    freezer.move_to(local(2026, 6, 17, 3, 30))
+    patch_client.data_end = local(2026, 6, 17, 0, 30)
+    await entry.runtime_data.async_refresh()
+    await settle(ha)
+    await entry.runtime_data.async_refresh()
+    await settle(ha)
+
+    latest = sensor(ha, entry, "latest_day_grid_import")
+    assert latest.attributes["date"] == date(2026, 6, 16)
+    assert float(latest.state) == 20.8
+
+    # After a restart the same answer comes from the imported statistics.
+    await ha.config_entries.async_reload(entry.entry_id)
+    await settle(ha)
+
+    latest = sensor(ha, entry, "latest_day_grid_import")
+    assert latest.attributes["date"] == date(2026, 6, 16)
+    assert float(latest.state) == 20.8
